@@ -5,12 +5,13 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { nativeVariant } from "./platform.ts";
 import manifest from "../package.json";
 
@@ -213,6 +214,57 @@ function isolatedLauncher(version?: string, binary = false) {
   }
   return { state, launcher: join(root, "bin/agent-handoff.ts") };
 }
+
+test("skill-path locates the installed companion without native dependencies or consuming stdin", async () => {
+  const { launcher } = isolatedLauncher();
+  const skill = join(dirname(dirname(launcher)), "skills/handoff/SKILL.md");
+  mkdirSync(dirname(skill), { recursive: true });
+  writeFileSync(skill, "synthetic companion fixture");
+  const child = Bun.spawn([process.execPath, launcher, "skill-path"], {
+    cwd: tmpdir(),
+    env: { PATH: process.env.PATH },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 2000,
+  });
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  child.stdin.end();
+  expect(exitCode).toBe(0);
+  expect(stderr).toBe("");
+  expect(stdout).toBe(`${realpathSync(skill)}\n`);
+});
+
+test("skill-path rejects arguments and refuses a companion escaping its package", () => {
+  const { root } = fixture();
+  const { launcher } = isolatedLauncher();
+  const unexpected = Bun.spawnSync(
+    [process.execPath, launcher, "skill-path", "extra"],
+    {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  expect(unexpected.exitCode).toBe(1);
+  expect(unexpected.stdout.toString()).toBe("");
+  const skill = join(dirname(dirname(launcher)), "skills/handoff/SKILL.md");
+  const outside = join(root, "external-companion");
+  writeFileSync(outside, "synthetic external companion");
+  mkdirSync(dirname(skill), { recursive: true });
+  symlinkSync(outside, skill);
+  const escaped = Bun.spawnSync([process.execPath, launcher, "skill-path"], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(escaped.exitCode).toBe(3);
+  expect(escaped.stdout.toString()).toBe("");
+});
 
 test("missing native dependency fails explicitly without invoking a build", () => {
   const { state, launcher } = isolatedLauncher();

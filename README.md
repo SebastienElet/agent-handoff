@@ -2,8 +2,9 @@
 
 `agent-handoff` reads a Stop event and its transcript, then requests the companion `handoff`
 skill when the configured context threshold is reached. The hook emits a request; the agent
-executes the skill and writes a resume prompt. The user or enclosing workflow creates the next
-session. No session is created by this package.
+executes the skill and writes a manual resume prompt or a structured note at an explicitly
+supplied workflow destination. The user or enclosing workflow creates the next session.
+No session is created by this package.
 
 Supported release targets are macOS ARM64 and Linux x64 glibc, with native builds
 and consumption checks on macOS 26 and Ubuntu 24.04 runners. Other architectures, musl and Windows
@@ -15,7 +16,7 @@ After publication, use Bun 1.4.3 in a durable, dedicated directory:
 
 ```sh
 bun init -y
-bun add --exact @sebastienelet/agent-handoff@0.0.2
+bun add --exact @sebastienelet/agent-handoff@0.0.3
 ```
 
 Commit that installation's manifest and `bun.lock`; subsequent installations use
@@ -31,9 +32,12 @@ Refuse an occupied or divergent skill destination before creating a link. Claude
 are the intended integrations; live discovery and activation have not been exercised for this
 extraction. Cursor has no declared Stop integration here.
 
+Use `agent-handoff skill-path` to locate the skill shipped by that exact selected package,
+instead of assuming that a global skill link points to the same version.
+
 ## Hook contract
 
-There are no CLI options. Read one JSON object from stdin with `hook_event_name: "Stop"`
+With no note command, read one JSON object from stdin with `hook_event_name: "Stop"`
 (Claude Code) or `event: "Stop"` (Codex), a nonempty `session_id`, `transcript_path`, and optional
 boolean `stop_hook_active`. Session IDs use ASCII letters, digits, `.`, `_` and `-`, excluding
 `.` and `..`. Both event names, when present, must be `Stop`. Extra arguments are ignored.
@@ -52,6 +56,47 @@ Success exits 0, either silently or with a JSON `decision: "block"` and a `reaso
 agent to use `/handoff` (Claude Code) or `$handoff` (Codex). Input, transcript and configuration
 errors exit 1; filesystem, output and launcher failures exit 3, with diagnostics on stderr.
 Host interpretation of the block request is distinct from the hook's exit code.
+
+## Structured workflow notes
+
+A launcher can supply `HANDOFF_NOTE_PATH` for a particular task. At the threshold, the hook asks
+the agent to use that destination through the existing skill; the hook does not write the note
+or launch another session. Without this explicit destination, the skill retains its manual
+copy-pasteable block. Do not reuse a previous task's destination or permissions implicitly.
+
+Use `agent-handoff note-schema` to obtain the canonical JSON Schema. The versioned note carries
+task identity, owner, goal, candidate, acquired permissions and a checkpoint. Each constraint
+names its instruction, source and scope: `previous_mandate` belongs to the note's originating
+task; `permanent` requires its current original source to apply. A note is declared task state,
+not an authorization grant. The consumer must check it against the current mandate and preserve
+explicit human prohibitions that remain applicable.
+
+When supplied, `HANDOFF_CONTEXT_PATH` points to the launcher's current read-only envelope
+(`format_version`, task identity, owner, goal, candidate and permissions). Copy that envelope
+unchanged and add the checkpoint. Use the package executable supplied in `HANDOFF_EXECUTABLE`
+when present, so an older installed binary cannot silently replace the workflow's selected version.
+
+`agent-handoff note-validate` reads a note from stdin and returns its normalized form without
+writing a file. To publish a prepared note in the workflow's existing private storage:
+
+```sh
+agent-handoff note-write /absolute/private/task/handoff.json < /absolute/private/task/prepared-note.json
+```
+
+The parent directory must already exist and be private (0700). Publication refuses a divergent note
+or a symbolic destination; repeating the same semantic note is idempotent. Keep notes and useful
+drafts outside the worktree cleanup cycle. Their content is private task work and is not exported
+to telemetry or automatically purged.
+
+Checkpoint outcomes separate an authorized `handoff` from a pending human `decision`, an external
+`dependency`, and declared `complete` work. Decisions contain a question, options and a
+recommendation; dependencies name an event and the action already authorized after it. Neither a
+recommendation nor a scope label supplies new permission. A `complete` declaration does not replace
+the project's acceptance oracle. A deliberate user stop must not become an automatic resume request.
+
+The launcher owns capacity waits, retry budgets, expiry and fresh-turn confirmation. A successful
+note write proves publication only. An uncertain response does not justify another session
+submission, and this package does not add provider fallback or polling of third-party PRs.
 
 ## State and rollback
 

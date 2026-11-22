@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 pub struct Environment {
     pub handoff_token_threshold: Option<String>,
     pub claude_code_auto_compact_window: Option<String>,
+    pub handoff_note_path: Option<OsString>,
     pub xdg_state_home: Option<OsString>,
     pub home: Option<OsString>,
 }
@@ -25,6 +26,9 @@ impl FromIterator<(OsString, OsString)> for Environment {
                 name if name == OsStr::new("XDG_STATE_HOME") => {
                     environment.xdg_state_home = Some(value);
                 }
+                name if name == OsStr::new("HANDOFF_NOTE_PATH") => {
+                    environment.handoff_note_path = Some(value);
+                }
                 name if name == OsStr::new("HOME") => {
                     environment.home = Some(value);
                 }
@@ -43,6 +47,7 @@ impl Environment {
             [
                 "HANDOFF_TOKEN_THRESHOLD",
                 "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                "HANDOFF_NOTE_PATH",
                 "XDG_STATE_HOME",
                 "HOME",
             ]

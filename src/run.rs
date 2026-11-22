@@ -1,3 +1,4 @@
+use crate::decision::handoff_output_for_note;
 use crate::state::join_posix;
 use crate::{
     Environment, HandoffError, SentinelState, create_sentinel, find_latest_usage, handoff_output,
@@ -6,6 +7,7 @@ use crate::{
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 
 /// # Errors
 /// Returns usage errors for invalid input, transcript, or threshold; returns unexpected errors for sentinel or output failures.
@@ -40,7 +42,10 @@ pub fn run_agent_handoff(
     if usage.used < threshold {
         return Ok(());
     }
-    let output = handoff_output(&usage, threshold)?;
+    let output = match environment.handoff_note_path.as_deref() {
+        Some(path) => handoff_output_for_note(&usage, threshold, Path::new(path))?,
+        None => handoff_output(&usage, threshold)?,
+    };
     if create_sentinel(&sentinel)? == SentinelState::Existing {
         return Ok(());
     }

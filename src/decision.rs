@@ -1,5 +1,6 @@
 use crate::{Agent, Environment, HandoffError, Usage};
 use serde::Serialize;
+use std::path::Path;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const TOKENS_PER_THOUSAND: u64 = 1_000;
@@ -50,9 +51,36 @@ pub fn handoff_output(usage: &Usage, threshold: u64) -> Result<Vec<u8>, HandoffE
         usage.used.div_euclid(TOKENS_PER_THOUSAND),
         threshold.div_euclid(TOKENS_PER_THOUSAND),
     );
+    serialize_decision(&reason)
+}
+
+pub fn handoff_output_for_note(
+    usage: &Usage,
+    threshold: u64,
+    path: &Path,
+) -> Result<Vec<u8>, HandoffError> {
+    crate::note_file::validate_note_path(path)?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| HandoffError::usage("handoff note destination must be UTF-8"))?;
+    let destination = serde_json::to_string(path)
+        .map_err(|_| HandoffError::unexpected("cannot encode handoff note destination"))?;
+    let invocation = match usage.agent {
+        Agent::ClaudeCode => "/handoff",
+        Agent::Codex => "$handoff",
+    };
+    let reason = format!(
+        "Context is at {}k tokens, past the {}k handoff threshold. Start no new work. Use {invocation} to publish a structured handoff note with the native note-write command using HANDOFF_NOTE_PATH (destination: {destination}). Preserve the current task identity, permissions, candidate, useful rejected attempts, open decisions and verification limits; mark every constraint previous_mandate or permanent with its source. The note does not grant authority. End this turn after writing; the authorized launcher owns any fresh session.",
+        usage.used.div_euclid(TOKENS_PER_THOUSAND),
+        threshold.div_euclid(TOKENS_PER_THOUSAND),
+    );
+    serialize_decision(&reason)
+}
+
+fn serialize_decision(reason: &str) -> Result<Vec<u8>, HandoffError> {
     let mut output = serde_json::to_vec_pretty(&BlockDecision {
         decision: "block",
-        reason: &reason,
+        reason,
     })
     .map_err(|_| HandoffError::unexpected("cannot serialize handoff decision"))?;
     output.push(b'\n');

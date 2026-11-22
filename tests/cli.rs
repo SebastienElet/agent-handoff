@@ -273,3 +273,38 @@ fn extra_cli_arguments_are_ignored() -> TestResult {
     assert!(!fixture.sentinel("extra-argument").exists());
     Ok(())
 }
+
+#[test]
+fn supervised_threshold_requests_a_structured_note_without_creating_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_claude_usage(85_000)?;
+    let note = fixture.root.path().join("private-note.json");
+    let mut command = fixture.command();
+    command.env("HANDOFF_NOTE_PATH", &note);
+    let output = run(command, &event(&fixture.transcript, "structured", false))?;
+    assert_eq!(output.status.code(), Some(0));
+    let decision: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let reason = decision
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing reason")?;
+    assert!(reason.contains("HANDOFF_NOTE_PATH"));
+    assert!(reason.contains(note.to_str().ok_or("non UTF-8 fixture")?));
+    assert!(reason.contains("structured"));
+    assert!(fixture.sentinel("structured").is_file());
+    assert!(!note.exists());
+    Ok(())
+}
+
+#[test]
+fn invalid_supervised_destination_is_refused_without_consuming_a_request() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_claude_usage(85_000)?;
+    let mut command = fixture.command();
+    command.env("HANDOFF_NOTE_PATH", "relative-note.json");
+    let output = run(command, &event(&fixture.transcript, "unsafe-note", false))?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(!fixture.sentinel("unsafe-note").exists());
+    Ok(())
+}
