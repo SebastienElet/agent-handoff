@@ -3,14 +3,16 @@
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 use agent_handoff::{Environment, HandoffError, run_agent_handoff};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use tempfile::TempDir;
 
 #[path = "cli/runtime_parity.rs"]
 mod runtime_parity;
+
+const CLAUDE_BLOCK: &[u8] = b"{\n  \"decision\": \"block\",\n  \"reason\": \"Context is at 85k tokens, past the 85k handoff threshold. Start no new work. Use /handoff to emit the resume prompt for a fresh session, preserving useful rejected attempts and their evidence, constraints and permissions, open decisions, verification limits and unfinished work, then stop.\"\n}\n";
 
 struct Fixture {
     root: TempDir,
@@ -45,6 +47,7 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-handoff"));
         command
+            .current_dir(self.root.path())
             .env_clear()
             .env("HOME", &self.home)
             .env("XDG_STATE_HOME", &self.state)
@@ -71,17 +74,25 @@ fn event(transcript: &Path, session_id: &str, stop_hook_active: bool) -> Vec<u8>
     .into_bytes()
 }
 
-fn run(mut command: Command, input: &[u8]) -> io::Result<Output> {
-    let mut child = command
+fn start(mut command: Command) -> io::Result<Child> {
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+}
+
+fn write_input(child: &mut Child, input: &[u8]) -> io::Result<()> {
     child
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("child stdin is not piped"))?
-        .write_all(input)?;
+        .write_all(input)
+}
+
+fn run(command: Command, input: &[u8]) -> io::Result<Output> {
+    let mut child = start(command)?;
+    write_input(&mut child, input)?;
     child.wait_with_output()
 }
 
@@ -111,19 +122,80 @@ fn below_threshold_usage_exits_cleanly_without_creating_a_sentinel() -> TestResu
 }
 
 #[test]
-fn threshold_usage_writes_exact_block_bytes_and_creates_the_sentinel() -> TestResult {
+fn threshold_usage_writes_exact_block_bytes_and_suppresses_replay() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write_claude_usage(85_000)?;
 
     let output = run_event(&fixture, "block")?;
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        output.stdout,
-        b"{\n  \"decision\": \"block\",\n  \"reason\": \"Context is at 85k tokens, past the 85k handoff threshold. Start no new work. Use /handoff to emit the resume prompt for a fresh session, preserving useful rejected attempts and their evidence, constraints and permissions, open decisions, verification limits and unfinished work, then stop.\"\n}\n"
-    );
+    assert_eq!(output.stdout, CLAUDE_BLOCK);
     assert_eq!(output.stderr, b"");
-    assert!(fixture.sentinel("block").is_file());
+    assert_eq!(fs::read(fixture.sentinel("block"))?, b"");
+    fs::remove_file(&fixture.transcript)?;
+    assert_clean_success(&run_event(&fixture, "block")?);
+    assert!(!fixture.home.exists());
+    Ok(())
+}
+
+#[test]
+fn codex_stop_uses_the_transcript_window_and_requests_the_codex_skill() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(
+        &fixture.transcript,
+        br#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":85000},"model_context_window":100000}}}"#,
+    )?;
+    let input = serde_json::json!({
+        "event": "Stop",
+        "session_id": "codex",
+        "transcript_path": fixture.transcript,
+    });
+    let mut command = fixture.command();
+    command.env_remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+
+    let output = run(command, &serde_json::to_vec(&input)?)?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stderr, b"");
+    let decision: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        decision.get("decision").and_then(serde_json::Value::as_str),
+        Some("block")
+    );
+    assert!(
+        decision
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|reason| reason.contains("Use $handoff"))
+    );
+    assert_eq!(fs::read(fixture.sentinel("codex"))?, b"");
+    Ok(())
+}
+
+#[test]
+fn concurrent_invocations_emit_exactly_one_request() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_claude_usage(85_000)?;
+    let input = event(&fixture.transcript, "concurrent", false);
+    let mut children = (0..16)
+        .map(|_| start(fixture.command()))
+        .collect::<io::Result<Vec<_>>>()?;
+    for child in &mut children {
+        write_input(child, &input)?;
+    }
+
+    let mut requests = 0;
+    for child in children {
+        let output = child.wait_with_output()?;
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stderr, b"");
+        if !output.stdout.is_empty() {
+            assert_eq!(output.stdout, CLAUDE_BLOCK);
+            requests += 1;
+        }
+    }
+    assert_eq!(requests, 1);
+    assert_eq!(fs::read(fixture.sentinel("concurrent"))?, b"");
     Ok(())
 }
 
@@ -197,6 +269,41 @@ fn transcripts_without_usage_records_exit_cleanly_without_a_sentinel() -> TestRe
 }
 
 #[test]
+fn invalid_stdin_uses_the_usage_exit_contract() -> TestResult {
+    let fixture = Fixture::new()?;
+
+    let output = run(fixture.command(), b"not-json")?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        output.stderr,
+        b"agent-handoff: invalid hook event: expected JSON\n"
+    );
+    assert!(!fixture.state.exists());
+    Ok(())
+}
+
+#[test]
+fn invalid_claude_windows_do_not_create_state() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_claude_usage(85_000)?;
+    let mut command = fixture.command();
+    command.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "invalid");
+
+    let output = run(command, &event(&fixture.transcript, "window", false))?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        output.stderr,
+        b"agent-handoff: invalid CLAUDE_CODE_AUTO_COMPACT_WINDOW\n"
+    );
+    assert!(!fixture.state.exists());
+    Ok(())
+}
+
+#[test]
 fn invalid_thresholds_do_not_create_a_sentinel() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write_claude_usage(90_000)?;
@@ -245,15 +352,18 @@ fn recursive_stop_returns_before_environment_and_transcript_access() -> TestResu
 }
 
 #[test]
-fn an_existing_sentinel_returns_before_transcript_access() -> TestResult {
+fn a_historical_sentinel_survives_without_transcript_or_window_access() -> TestResult {
     let fixture = Fixture::new()?;
     let sentinel = fixture.sentinel("existing");
     fs::create_dir_all(sentinel.parent().ok_or("fixture path has no parent")?)?;
-    File::create(&sentinel)?;
+    fs::write(&sentinel, b"historical")?;
+    let mut command = fixture.command();
+    command.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "invalid");
 
-    let output = run_event(&fixture, "existing")?;
+    let output = run(command, &event(&fixture.transcript, "existing", false))?;
 
     assert_clean_success(&output);
+    assert_eq!(fs::read(&sentinel)?, b"historical");
     Ok(())
 }
 
