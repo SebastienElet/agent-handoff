@@ -5,7 +5,7 @@ description: >
   window is nearly full, a Stop hook reports the handoff threshold, or a resume prompt is asked
   for. Make sure to use it whenever a session must continue elsewhere, even if the context limit
   is never named.
-compatibility: Claude Code or Codex; optional agent-handoff Stop hook installed with Bun
+compatibility: Claude Code or Codex with an optional native agent-handoff Stop hook
 metadata:
   category: ops
 ---

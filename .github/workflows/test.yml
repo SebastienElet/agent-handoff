@@ -24,11 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.3
       - run: rustup show active-toolchain
-      - run: bun install --frozen-lockfile --ignore-scripts
       - run: cargo fmt --all --check
       - run: cargo check --workspace --all-targets --all-features --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -37,16 +33,14 @@ jobs:
         env:
           RUSTDOCFLAGS: -Dwarnings
       - run: cargo build --release --locked
-      - run: bun run package:native
-      - run: bun run test
-      - run: bun run typecheck
-      - run: mkdir dist
-      - run: bun pm pack --filename dist/entry.tgz
-      - run: bun pm pack --filename "$GITHUB_WORKSPACE/dist/native.tgz"
-        working-directory: packages/agent-handoff-${{ matrix.variant }}
-      - run: bun test tests/package.test.ts
+      - run: bash scripts/package-release.sh
+      - name: Verify the extracted release
+        run: bash "$GITHUB_WORKSPACE/scripts/verify-release.sh" "$GITHUB_WORKSPACE"/dist/agent-handoff-*-"$RELEASE_VARIANT".tar.gz
+        working-directory: ${{ runner.temp }}
+        env:
+          RELEASE_VARIANT: ${{ matrix.variant }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.variant }}
-          path: dist/*.tgz
+          path: dist/agent-handoff-*-${{ matrix.variant }}.tar.gz*
           if-no-files-found: error
