@@ -134,8 +134,14 @@ bash scripts/verify-release.sh dist/agent-handoff-X.Y.Z-darwin-arm64.tar.gz
 
 To publish, update the version in `Cargo.toml` and regenerate `Cargo.lock`. After the version
 change lands on `main` and CI passes, create and push a matching `vX.Y.Z` tag on that commit.
-The publish workflow builds and verifies the native archives on both targets, then attaches
-each archive and its checksum to a GitHub Release for that tag.
+Start the publish workflow manually for that tag:
+
+```sh
+gh workflow run publish.yml --repo SebastienElet/agent-handoff --ref vX.Y.Z
+```
+
+The workflow builds and verifies the native archives on both targets, then attaches each archive
+and its checksum to a GitHub Release for that tag. Pushing a tag does not publish a release.
 
 If publication is interrupted, inspect the release and its assets before rerunning the workflow.
 If a draft remains, remove the incomplete draft before retrying and keep the tag.
